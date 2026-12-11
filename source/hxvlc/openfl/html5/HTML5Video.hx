@@ -6,18 +6,21 @@ import haxe.io.Bytes;
 import haxe.io.Path;
 
 import hxvlc.openfl.Location;
+import hxvlc.openfl.Texture;
 import hxvlc.openfl.Video;
 
 import js.Browser;
-import js.html.CanvasElement;
-import js.html.CanvasRenderingContext2D;
 import js.html.VideoElement;
+import js.html.XMLHttpRequest;
 
+import openfl.Lib;
 import openfl.display.BitmapData;
 import openfl.utils.Assets;
 
 using StringTools;
 
+@:access(openfl.display.BitmapData)
+@:access(openfl.display3D.textures.TextureBase)
 class HTML5Video
 {
 	@:noCompletion
@@ -28,12 +31,6 @@ class HTML5Video
 
 	@:noCompletion
 	private var videoElement:VideoElement;
-
-	@:noCompletion
-	private var frameCanvas:Null<CanvasElement>;
-
-	@:noCompletion
-	private var frameContext:Null<CanvasRenderingContext2D>;
 
 	@:noCompletion
 	private var ownedObjectUrl:Null<String>;
@@ -95,23 +92,38 @@ class HTML5Video
 		{
 			final location:String = cast(location, String);
 
-			if (!isDirectSource(location) && Assets.exists(location))
+			if (!isDirectSource(location))
 			{
-				final assetPath:Null<String> = Assets.getPath(location);
-
-				if (assetPath != null && assetPath.length > 0)
-					return loadInternal(assetPath, options);
-
-				try
+				if (sourceExists(location))
+					return loadInternal(location, options);
+				else if (Assets.exists(location))
 				{
-					final assetBytes:Bytes = Assets.getBytes(location);
+					final assetPath:Null<String> = Assets.getPath(location);
 
-					if (assetBytes != null)
-						return loadBytes(assetBytes, mimeType(Path.extension(location)));
+					if (assetPath != null)
+					{
+						if (sourceExists(assetPath))
+							return loadInternal(assetPath, options);
+						else
+						{
+							try
+							{
+								final assetBytes:Bytes = Assets.getBytes(location);
+
+								if (assetBytes != null)
+									return loadBytes(assetBytes, mimeType(Path.extension(location)));
+							}
+							catch (e:Dynamic)
+								return false;
+						}
+					}
+
+					return false;
 				}
-				catch (e:Dynamic) {}
-
-				return false;
+				else
+				{
+					return false;
+				}
 			}
 		}
 
@@ -510,8 +522,6 @@ class HTML5Video
 
 		source = null;
 		framePending = false;
-		frameCanvas = null;
-		frameContext = null;
 	}
 
 	@:noCompletion
@@ -520,33 +530,23 @@ class HTML5Video
 		if (videoElement == null || width <= 0 || height <= 0)
 			return;
 
-		if (frameCanvas != null && frameCanvas.width == width && frameCanvas.height == height)
+		if (Lib.current.stage?.context3D == null)
 			return;
 
-		final canvas:CanvasElement = cast Browser.document.createElement('canvas');
-
-		canvas.width = width;
-
-		canvas.height = height;
-
-		final context:Null<CanvasRenderingContext2D> = canvas.getContext2d();
-
-		if (context == null)
-		{
-			dispatchError('Could not create a 2D canvas context for video rendering.');
+		if (video.bitmapData != null && video.bitmapData.width == width && video.bitmapData.height == height)
 			return;
-		}
-
-		context.imageSmoothingEnabled = video.smoothing;
-
-		frameCanvas = canvas;
-
-		frameContext = context;
 
 		if (video.bitmapData != null)
 			video.bitmapData.dispose();
 
-		video.bitmapData = BitmapData.fromCanvas(canvas);
+		video.bitmapData = new BitmapData(0, 0, true, 0);
+
+		video.bitmapData.rect.setTo(0, 0, width, height);
+
+		video.bitmapData.__texture = new Texture(Lib.current.stage.context3D, width, height);
+		video.bitmapData.__textureContext = video.bitmapData.__texture.__textureContext;
+		video.bitmapData.__resize(width, height);
+		video.bitmapData.__isValid = true;
 
 		video.onVideoFormatSetup.dispatch();
 	}
@@ -554,25 +554,22 @@ class HTML5Video
 	@:noCompletion
 	private function renderCurrentFrame():Void
 	{
-		if (videoElement == null || frameCanvas == null || frameContext == null || video.bitmapData == null)
+		if (videoElement == null || videoElement.readyState < 2 || videoElement.videoWidth <= 0 || videoElement.videoHeight <= 0)
 			return;
 
-		if (videoElement.readyState < 2 || videoElement.videoWidth <= 0 || videoElement.videoHeight <= 0)
-			return;
-
-		if (frameCanvas.width != videoElement.videoWidth || frameCanvas.height != videoElement.videoHeight)
-		{
+		if (video.bitmapData == null
+			|| video.bitmapData.width != videoElement.videoWidth
+			|| video.bitmapData.height != videoElement.videoHeight)
 			setupFrameBuffer(videoElement.videoWidth, videoElement.videoHeight);
 
-			if (frameCanvas == null || frameContext == null || video.bitmapData == null)
-				return;
-		}
+		if (video.bitmapData == null || video.bitmapData.__texture == null)
+			return;
 
-		frameContext.drawImage(videoElement, 0, 0, frameCanvas.width, frameCanvas.height);
+		final videoTexture:Texture = cast(video.bitmapData.__texture, Texture);
 
-		video.bitmapData.image.dirty = true;
+		videoTexture.uploadFromVideoElement(videoElement);
 
-		video.bitmapData.image.version++;
+		video.invalidateRender();
 	}
 
 	@:noCompletion
@@ -726,9 +723,36 @@ class HTML5Video
 	}
 
 	@:noCompletion
-	private static inline function int64ToFloat(value:Int64):Float
+	private static function int64ToFloat(value:Dynamic):Float
 	{
-		return Std.parseFloat(Int64.toStr(value));
+		return js.Syntax.typeof(value) == 'number' ? value : Std.parseFloat(Int64.toStr(value));
+	}
+
+	@:noCompletion
+	private static function sourceExists(url:String):Bool
+	{
+		if (url == null || url.length == 0)
+			return false;
+
+		try
+		{
+			final xhr:XMLHttpRequest = new XMLHttpRequest();
+
+			xhr.open('HEAD', url, false);
+
+			xhr.send();
+
+			if (xhr.status == 405 || xhr.status == 501)
+				return true;
+
+			final contentType:String = xhr.getResponseHeader('Content-Type') ?? '';
+
+			if (xhr.status >= 200 && xhr.status < 400 && !contentType.startsWith('text/html'))
+				return true;
+		}
+		catch (e:Dynamic) {}
+
+		return false;
 	}
 
 	@:noCompletion
